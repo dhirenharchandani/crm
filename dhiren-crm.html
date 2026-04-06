@@ -12,6 +12,32 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
 <link href="https://cdnjs.cloudflare.com/ajax/libs/tailwindcss/2.2.19/tailwind.min.css" rel="stylesheet">
+<!-- Firebase SDK -->
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+  // ─── Firebase Configuration ───
+  // REPLACE with your Firebase project config
+  const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyBXsoElMHLajz0II4aAr924K2h6ugQOVBk",
+    authDomain: "inner-game-crm.firebaseapp.com",
+    projectId: "inner-game-crm",
+    storageBucket: "inner-game-crm.firebasestorage.app",
+    messagingSenderId: "328943165826",
+    appId: "1:328943165826:web:009fa9d1ac68d49e0f6f9b"
+  };
+
+  // Initialize Firebase
+  const _fbReady = FIREBASE_CONFIG.apiKey !== "PLACEHOLDER";
+  let _fbApp, _fbAuth, _fbDb;
+  if (_fbReady) {
+    _fbApp = firebase.initializeApp(FIREBASE_CONFIG);
+    _fbAuth = firebase.auth();
+    _fbDb = firebase.firestore();
+    _fbDb.enablePersistence({ synchronizeTabs: true }).catch(e => console.warn('[CRM] Firestore persistence:', e.code));
+  }
+</script>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
 
@@ -175,6 +201,28 @@
     -webkit-tap-highlight-color: transparent; }
   .mobile-tab.active { color: var(--accent); background: var(--accent-light); }
   .mobile-tab span:first-child { font-size: 18px; line-height: 1; }
+
+  /* ─── Login Screen ─── */
+  .login-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: var(--bg-primary); padding: 20px; }
+  .login-card { background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 16px;
+    padding: 40px; max-width: 400px; width: 100%; text-align: center; box-shadow: var(--card-shadow); }
+  .login-btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 12px 24px;
+    background: var(--accent); border: none; border-radius: 8px; font-size: 14px; font-weight: 600;
+    color: white; cursor: pointer; transition: opacity 0.2s; width: 100%; }
+  .login-btn:hover { opacity: 0.9; }
+  .login-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .login-input { width: 100%; padding: 12px 16px; border-radius: 8px; font-size: 14px; margin-bottom: 12px;
+    background: var(--input-bg); border: 1px solid var(--input-border); color: var(--text-primary); }
+  .login-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99,102,241,0.15); }
+  .login-error { color: #ef4444; font-size: 12px; margin-bottom: 8px; }
+  .sync-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 9999px;
+    font-size: 10px; font-weight: 600; }
+  .sync-online { background: #dcfce7; color: #16a34a; }
+  .sync-offline { background: #fef3c7; color: #d97706; }
+  .dark .sync-online { background: #052e16; color: #86efac; }
+  .dark .sync-offline { background: #451a03; color: #fcd34d; }
+  .dark .login-input { background: #1e293b; border-color: #475569; color: #f1f5f9; }
 </style>
 </head>
 <body>
@@ -1631,9 +1679,213 @@ const SettingsView = ({ stages, onUpdateStages, onRenameStage, cadence, onUpdate
   );
 };
 
+// ─── Firestore Sync Layer ───
+// Fixed document path for single-user CRM (data shared across all devices)
+const CRM_DOC_ID = 'dhiren_crm_main';
+const firestoreDocPath = () => _fbDb ? _fbDb.collection('crm_data').doc(CRM_DOC_ID) : null;
+
+const firestoreSave = async (data) => {
+  if (!_fbReady) return;
+  try {
+    const doc = firestoreDocPath();
+    if (!doc) return;
+    const json = JSON.stringify(data);
+    await doc.set({ payload: json, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
+    console.log('[CRM] Firestore save OK (' + (data.contacts||[]).length + ' contacts, ' + Math.round(json.length/1024) + 'KB)');
+  } catch(e) { console.error('[CRM] Firestore save failed:', e); }
+};
+
+const firestoreLoad = async () => {
+  if (!_fbReady) return null;
+  try {
+    const doc = firestoreDocPath();
+    if (!doc) return null;
+    const snap = await doc.get();
+    if (!snap.exists) return null;
+    const raw = snap.data().payload;
+    return raw ? JSON.parse(raw) : null;
+  } catch(e) { console.error('[CRM] Firestore load failed:', e); return null; }
+};
+
+// SHA-256 hash function for password verification
+const sha256 = async (message) => {
+  const msgBuffer = new TextEncoder().encode(message);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+};
+
+const PASS_HASH = '6817950cf218e98a9dad901333432fd99b05f16dfc69d5075b0fda905d7b71d2';
+const AUTH_KEY = 'inner-game-crm-auth';
+
+// ─── Auth Wrapper & Login Screen ───
+const LoginScreen = ({ onLogin, loading }) => {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setChecking(true);
+    try {
+      const hash = await sha256(password);
+      if (username === 'dhirenharchandani' && hash === PASS_HASH) {
+        sessionStorage.setItem(AUTH_KEY, 'true');
+        // Sign in anonymously to Firebase for Firestore access
+        if (_fbReady) await _fbAuth.signInAnonymously();
+        onLogin();
+      } else {
+        setError('Invalid username or password');
+      }
+    } catch(err) {
+      setError('Login failed: ' + err.message);
+    }
+    setChecking(false);
+  };
+
+  return (
+    <div className="login-screen">
+      <div className="login-card">
+        <div style={{fontSize: '48px', marginBottom: '16px'}}>{'\uD83C\uDFAF'}</div>
+        <h1 className="text-2xl font-bold mb-2" style={{color: 'var(--text-primary)'}}>Inner Game CRM</h1>
+        <p className="text-sm mb-6" style={{color: 'var(--text-secondary)'}}>Sign in to access your CRM</p>
+        {loading ? (
+          <div className="text-sm" style={{color: 'var(--text-tertiary)'}}>Loading...</div>
+        ) : (
+          <form onSubmit={handleSubmit}>
+            <input type="text" className="login-input" placeholder="Username" value={username}
+              onChange={e => setUsername(e.target.value)} autoComplete="username" autoFocus />
+            <input type="password" className="login-input" placeholder="Password" value={password}
+              onChange={e => setPassword(e.target.value)} autoComplete="current-password" />
+            {error && <div className="login-error">{error}</div>}
+            <button type="submit" className="login-btn" disabled={checking || !username || !password}>
+              {checking ? 'Signing in...' : 'Sign In'}
+            </button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const DataMigrationScreen = ({ onImport, onSkip }) => {
+  const fileRef = useRef();
+  const [importing, setImporting] = useState(false);
+
+  const handleFile = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setImporting(true);
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const data = JSON.parse(ev.target.result);
+        onImport(data);
+      } catch(err) { alert('Invalid JSON file'); setImporting(false); }
+    };
+    reader.readAsText(file);
+  };
+
+  // Check if there's localStorage data to auto-migrate
+  const localData = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('inner-game-crm-data');
+      if (raw) { const d = JSON.parse(raw); if (d.contacts && d.contacts.length > 0) return d; }
+    } catch(e) {}
+    return null;
+  }, []);
+
+  return (
+    <div className="login-screen">
+      <div className="login-card">
+        <div style={{fontSize: '48px', marginBottom: '16px'}}>{'📦'}</div>
+        <h1 className="text-xl font-bold mb-2" style={{color: 'var(--text-primary)'}}>Welcome, Dhiren!</h1>
+        <p className="text-sm mb-6" style={{color: 'var(--text-secondary)'}}>No CRM data found in the cloud yet. Import your existing data to get started.</p>
+
+        {localData && (
+          <div className="mb-4">
+            <button onClick={() => { setImporting(true); onImport(localData); }}
+              className="w-full py-3 text-white rounded-lg font-semibold hover:opacity-90 mb-3" style={{background: 'var(--accent)'}}>
+              {importing ? 'Importing...' : 'Import from this browser (' + localData.contacts.length + ' contacts)'}
+            </button>
+            <div className="text-xs mb-3" style={{color: 'var(--text-tertiary)'}}>Found existing data in this browser's storage</div>
+          </div>
+        )}
+
+        <div className="mb-4">
+          <button onClick={() => fileRef.current && fileRef.current.click()}
+            className="w-full py-3 rounded-lg font-semibold border" style={{background: 'var(--bg-tertiary)', color: 'var(--text-primary)', borderColor: 'var(--border)'}}>
+            Upload JSON Backup File
+          </button>
+          <input type="file" ref={fileRef} accept=".json" className="hidden" onChange={handleFile} />
+        </div>
+
+        <button onClick={onSkip} className="text-sm hover:underline" style={{color: 'var(--text-tertiary)'}}>
+          Start fresh (empty CRM)
+        </button>
+      </div>
+    </div>
+  );
+};
+
+// ─── App Wrapper (handles auth + data loading) ───
+const AppWrapper = () => {
+  const [authed, setAuthed] = useState(() => sessionStorage.getItem(AUTH_KEY) === 'true');
+  const [cloudData, setCloudData] = useState(undefined); // undefined = loading, null = not found
+  const [migrationDone, setMigrationDone] = useState(false);
+  const [fbReady, setFbReady] = useState(false);
+
+  // On mount, if already authed, ensure Firebase anonymous auth
+  useEffect(() => {
+    if (!authed || !_fbReady) return;
+    const init = async () => {
+      if (!_fbAuth.currentUser) {
+        await _fbAuth.signInAnonymously();
+      }
+      setFbReady(true);
+    };
+    init().catch(e => { console.warn('[CRM] Firebase init:', e); setFbReady(true); });
+  }, [authed]);
+
+  // Load cloud data when Firebase is ready
+  useEffect(() => {
+    if (!authed || !fbReady) return;
+    firestoreLoad().then(d => {
+      setCloudData(d || null);
+      if (d) setMigrationDone(true);
+    });
+  }, [authed, fbReady]);
+
+  // Not logged in
+  if (!authed) return <LoginScreen onLogin={() => setAuthed(true)} loading={false} />;
+
+  // Loading cloud data
+  if (_fbReady && cloudData === undefined && !migrationDone) {
+    return <LoginScreen loading={true} />;
+  }
+
+  // No cloud data — show migration screen
+  if (_fbReady && cloudData === null && !migrationDone) {
+    return <DataMigrationScreen onSkip={() => { setMigrationDone(true); setCloudData(null); }}
+      onImport={(d) => {
+        const migrated = migrateData(d);
+        firestoreSave(migrated);
+        setCloudData(migrated);
+        setMigrationDone(true);
+      }} />;
+  }
+
+  return <App user={authed} initialCloudData={cloudData} />;
+};
+
 // ─── App Component ───
-const App = () => {
-  const [data, setData] = useState(() => loadData());
+const App = ({ user, initialCloudData }) => {
+  const [data, setData] = useState(() => {
+    if (initialCloudData) return migrateData(initialCloudData);
+    return loadData();
+  });
   const [activeTab, setActiveTab] = useState('today');
   const [selectedContact, setSelectedContact] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1674,7 +1926,40 @@ const App = () => {
     return diffDays > BACKUP_REMINDER_DAYS;
   }, [lastBackupDownload]);
 
-  useEffect(() => { saveData(data); }, [data]);
+  useEffect(() => {
+    saveData(data);
+    if (user && _fbReady) firestoreSave(data);
+  }, [data]);
+
+  // Real-time Firestore listener for cross-device sync
+  useEffect(() => {
+    if (!user || !_fbReady) return;
+    const doc = firestoreDocPath();
+    if (!doc) return;
+    const unsub = doc.onSnapshot({ includeMetadataChanges: false }, (snap) => {
+      if (!snap.exists) return;
+      const meta = snap.metadata;
+      // Only apply remote changes (not our own writes)
+      if (!meta.hasPendingWrites) {
+        try {
+          const remote = JSON.parse(snap.data().payload);
+          if (remote && remote.contacts) {
+            // Compare contact counts to detect real remote changes
+            setData(prev => {
+              const prevJson = JSON.stringify(prev);
+              const remoteJson = snap.data().payload;
+              if (prevJson !== remoteJson) {
+                console.log('[CRM] Synced from cloud (' + remote.contacts.length + ' contacts)');
+                return migrateData(remote);
+              }
+              return prev;
+            });
+          }
+        } catch(e) { console.warn('[CRM] Snapshot parse error:', e); }
+      }
+    });
+    return () => unsub();
+  }, [user]);
 
   // On first load, check if IDB has better data than localStorage
   useEffect(() => {
@@ -1887,9 +2172,15 @@ const App = () => {
           <button onClick={handleDownloadJSON} className={"px-3 py-2 rounded-lg text-sm font-medium transition-colors " + (backupIsStale ? "bg-amber-500 text-white hover:bg-amber-600" : "")} style={backupIsStale ? {} : {background: 'var(--bg-tertiary)', color: 'var(--text-secondary)'}} title={lastBackupDownload ? "Last downloaded: " + lastBackupDownload.toLocaleDateString() : "Never downloaded a backup"}>
             {backupIsStale ? '\u26A0\uFE0F Backup' : '\uD83D\uDCE5 Backup'}
           </button>
+          {_fbReady && <span className="sync-badge sync-online">{'\u2601'} Synced</span>}
+          {!_fbReady && <span className="sync-badge sync-offline">{'\uD83D\uDCBB'} Local Only</span>}
           <button onClick={() => setDarkMode(d => !d)} className="theme-toggle" title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'} />
           <button onClick={() => setShowShortcuts(true)} className="text-xs text-gray-400 hover:text-gray-600 cursor-pointer" title="Keyboard shortcuts"><span className="kbd">?</span></button>
           <button onClick={handleAddContact} className="px-4 py-2 rounded-lg text-sm font-medium text-white hover:opacity-90" style={{background: 'var(--accent)'}}>+ Add</button>
+          <button onClick={() => { if(confirm('Sign out?')) { sessionStorage.removeItem(AUTH_KEY); if(_fbReady) _fbAuth.signOut(); window.location.reload(); } }}
+            className="flex items-center gap-1" title="Sign out">
+            <span className="w-7 h-7 rounded-full flex items-center justify-content text-xs font-bold text-white" style={{background: 'var(--accent)', display:'flex', alignItems:'center', justifyContent:'center'}}>D</span>
+          </button>
         </div>
         {backupIsStale && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 flex items-center gap-3" style={{zIndex:39}}>
@@ -1978,7 +2269,7 @@ const App = () => {
   );
 };
 
-ReactDOM.render(<App />, document.getElementById('root'));
+ReactDOM.render(<AppWrapper />, document.getElementById('root'));
 </script>
 </body>
 </html>
