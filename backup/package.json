@@ -1,0 +1,12 @@
+{
+  "name": "crm-backup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Auto-backup Inner Game CRM data from Firestore to local files",
+  "scripts": {
+    "backup": "node backup.js"
+  },
+  "dependencies": {
+    "firebase": "^10.12.2"
+  }
+}
